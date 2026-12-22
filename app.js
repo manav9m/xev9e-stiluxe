@@ -5,6 +5,7 @@ import { MeshoptDecoder } from 'three/addons/libs/meshopt_decoder.module.js';
 import { Pipeline, Governor } from './pipeline.js';
 import { Sound } from './audio.js';
 import { PAINTS, SCENES, SHOTS, TURN } from './config.js';
+import { Cloth, size as CLOTH } from './cloth-sim.js';
 import { glsl, paintMaterial, tintMaterial, glassMaterial, aoPatch, lampMaterial, clothMaterial, groundMaterial, skyMaterial, shaftMaterial, dustMaterial, beamMaterial, bakeNoise, noiseTex, SQ } from './materials.js';
 
 const $ = s => document.querySelector(s), V3 = (x, y, z) => new THREE.Vector3(x, y, z), clamp = THREE.MathUtils.clamp, lerp = THREE.MathUtils.lerp;
@@ -26,8 +27,6 @@ const controls = new OrbitControls(camera, canvas); Object.assign(controls, { en
 /* ---------- loading ---------- */
 const bar = $('#bar i'); let got = 0; const SIZE = 1.35e6;
 async function bytes(u) { const r = await fetch(u); if (!r.ok) throw new Error(u + ' ' + r.status); if (!r.body) return r.arrayBuffer(); const rd = r.body.getReader(), L = []; let n = 0; for (; ;) { const { done, value } = await rd.read(); if (done) break; L.push(value); n += value.length; got += value.length; bar.style.width = Math.min(98, got / SIZE * 100) + '%'; } const o = new Uint8Array(n); let k = 0; for (const a of L) { o.set(a, k); k += a.length; } return o.buffer; }
-const json = async u => JSON.parse(new TextDecoder().decode(await bytes(u)));
-async function pixels(u, w, h) { const b = await createImageBitmap(new Blob([await bytes(u)]), { colorSpaceConversion: 'none', premultiplyAlpha: 'none' }); const c = document.createElement('canvas'); c.width = w || b.width; c.height = h || b.height; const x = c.getContext('2d', { willReadFrequently: true }); x.imageSmoothingQuality = 'high'; x.drawImage(b, 0, 0, c.width, c.height); return x.getImageData(0, 0, c.width, c.height); }
 async function texture(u, srgb) { const b = await createImageBitmap(new Blob([await bytes(u)]), { imageOrientation: 'flipY' }); const t = new THREE.Texture(b); t.flipY = false; if (srgb) t.colorSpace = THREE.SRGBColorSpace; t.minFilter = THREE.LinearFilter; t.generateMipmaps = false; t.wrapS = THREE.RepeatWrapping; t.anisotropy = 4; t.needsUpdate = true; return t; }
 
 /* ---------- environments ---------- */
@@ -122,40 +121,22 @@ function buildCar(gltf, proxy) {
 }
 
 /* ---------- cloth ---------- */
-const cloth = { ready: false, active: true, awake: false, speed: 0, progress: 0 };
+const cloth = { active: true, awake: false, speed: 0, progress: 0, lift: 0, sim: null };
 async function buildCloth() {
-  const [F, D, fi, di, src] = await Promise.all([json('field.json'), json('drape.json'), pixels('field.png'), pixels('drape.png'), bytes('cloth.js')]);
-  const sdf = new Int8Array(F.n[0] * F.n[1] * F.n[2]); for (let i = 0; i < sdf.length; i++) sdf[i] = fi.data[i * 4] - 128;
-  const { nx, nz } = D, rest = new Float32Array(nx * nz * 3), W = nz * 2; for (let i = 0; i < nx; i++) for (let k = 0; k < nz; k++) for (let c = 0; c < 3; c++) rest[(i * nz + k) * 3 + c] = (di.data[(i * W + k) * 4 + c] * 256 + di.data[(i * W + k + nz) * 4 + c] - 32768) / D.s;
-  const code = new TextDecoder().decode(src) + `
-let c,run=0,last=0,slow=1,R;onmessage=e=>{const m=e.data;
- if(m.init){c=new Cloth(m.init);R=m.rest;c.p.set(R);c.sub=m.init.sub;c.t0=c.covered();out()}
- else if(m.reset){c.p.set(R);c.v.fill(0);c.grab=null;c.pullDir=null;c.fric=.16;run=0;out()}
- else if(m.grab!=null){c.setGrab(m.grab,m.r);run=1}
- else if(m.to&&c.grab&&!c.pullDir){c.grab.tx=m.to[0];c.grab.ty=m.to[1];c.grab.tz=m.to[2]}
- else if(m.drop){if(!c.pullDir)c.grab=null}
- else if(m.auto){c.auto(m.auto[0],m.auto[1]);run=1}
- else if(m.stop){run=0}
- if(m.slow)slow=m.slow;
- if(m.tick&&c){ if(!run){return} const dt=Math.min(m.tick,1/30)*slow;c.advance(dt);const t=performance.now();c.step(dt,Math.max(3,Math.round(c.sub*dt*60+.4)));out(performance.now()-t)}};
-function out(ms){const n=c.n,b=new Float32Array(n*4);let s=0;for(let i=0;i<n;i++){b[i*4]=c.p[i*3];b[i*4+1]=c.p[i*3+1];b[i*4+2]=c.p[i*3+2];b[i*4+3]=1;if(!(i%7))s+=Math.hypot(c.v[i*3],c.v[i*3+1],c.v[i*3+2])}postMessage({b,ms,speed:s/(n/7),cover:c.covered()/c.t0},[b.buffer])}`;
-  const w = cloth.worker = new Worker(URL.createObjectURL(new Blob([code], { type: 'text/javascript' }))); cloth.busy = true;
-  const tex = cloth.tex = new THREE.DataTexture(new Float32Array(nx * nz * 4), nz, nx, THREE.RGBAFormat, THREE.FloatType); cloth.nx = nx; cloth.nz = nz;
+  const sim = cloth.sim = await Cloth.load((await bytes('cloth.bin')).slice(0)), { nx, nz, lx, lz } = CLOTH;
+  const tex = cloth.tex = new THREE.DataTexture(sim.out, nz, nx, THREE.RGBAFormat, THREE.FloatType); tex.needsUpdate = true; // the solver writes straight into this picture
   const up = T.up, g = new THREE.PlaneGeometry(1, 1, (nz - 1) * up, (nx - 1) * up); g.boundingSphere = new THREE.Sphere(V3(0, 0, 0), 1e3); g.index.array.reverse();
-  const { mat, depth } = clothMaterial(U, tex, nx, nz, D.lx, D.lz); const m = cloth.mesh = new THREE.Mesh(g, mat); m.customDepthMaterial = depth; m.castShadow = m.receiveShadow = true; m.frustumCulled = false; scene.add(m);
-  await new Promise(r => { w.onmessage = e => { const d = e.data; tex.image.data = d.b; tex.needsUpdate = true; cloth.busy = false; cloth.speed = d.speed; cloth.cover = d.cover; cloth.ms = d.ms; cloth.ready = true; dirty(); if (state === 'covered' && cloth.awake && d.cover < .7) finish(); r(); }; w.postMessage({ init: { nx, nz, lx: D.lx, lz: D.lz, sdf, sn: F.n, lo: F.lo, h: F.h, sub: T.sub }, rest }); });
+  const { mat, depth } = clothMaterial(U, tex, nx, nz, lx, lz); const m = cloth.mesh = new THREE.Mesh(g, mat); m.customDepthMaterial = depth; m.castShadow = m.receiveShadow = true; m.frustumCulled = false; m.renderOrder = -2; scene.add(m); // drawn first, so what it hides costs nothing
 }
-const ray = new THREE.Raycaster(), ndc = new THREE.Vector2(), A = V3(), B = V3(), C = V3(), P = V3();
-function hitCloth(e) { // coarse triangles are enough to find the nearest particle
-  if (!cloth.active) return null; const r = canvas.getBoundingClientRect(); ndc.set((e.clientX - r.left) / r.width * 2 - 1, -(e.clientY - r.top) / r.height * 2 + 1); ray.setFromCamera(ndc, camera); const d = cloth.tex.image.data, { nx, nz } = cloth; let best = 1e9, id = -1; const g = (v, i) => v.set(d[i * 4], d[i * 4 + 1], d[i * 4 + 2]);
-  for (let i = 0; i < nx - 1; i++) for (let k = 0; k < nz - 1; k++) { const a = i * nz + k; for (let q = 0; q < 2; q++) { g(A, q ? a + nz + 1 : a); g(B, q ? a + nz : a + 1); g(C, q ? a + 1 : a + nz); if (ray.ray.intersectTriangle(A, B, C, false, P)) { const L = P.distanceTo(ray.ray.origin); if (L < best) { best = L; id = P.distanceTo(A) < P.distanceTo(B) ? (P.distanceTo(A) < P.distanceTo(C) ? (q ? a + nz + 1 : a) : (q ? a + 1 : a + nz)) : (P.distanceTo(B) < P.distanceTo(C) ? (q ? a + nz : a + 1) : (q ? a + 1 : a + nz)); } } } }
-  return id < 0 ? null : { id, p: g(V3(), id) };
-}
+function resetCloth() { cloth.sim.reset(); cloth.lift = 0; cloth.tex.needsUpdate = true; dirty(); }
+const ray = new THREE.Raycaster(), ndc = new THREE.Vector2(), P = V3(), toward = V3();
+function aim(e) { ndc.set(e.clientX / innerWidth * 2 - 1, 1 - e.clientY / innerHeight * 2); ray.setFromCamera(ndc, camera); return ray.ray; }
+function hitCloth(e) { if (!cloth.active) return null; const r = aim(e), id = cloth.sim.pick(r.origin, r.direction), d = cloth.sim.out; return id < 0 ? null : { id, p: V3(d[id * 4], d[id * 4 + 1], d[id * 4 + 2]) }; }
 const drag = { on: false, plane: new THREE.Plane(), from: V3(), to: V3() };
-canvas.addEventListener('pointerdown', e => { if (state !== 'covered' || e.button) return; const h = hitCloth(e); if (!h) return; controls.enabled = false; drag.on = true; drag.id = e.pointerId; canvas.setPointerCapture?.(e.pointerId); drag.from.copy(h.p); drag.to.copy(h.p); drag.plane.setFromNormalAndCoplanarPoint(camera.getWorldDirection(V3()).negate(), h.p); cloth.awake = true; cloth.worker.postMessage({ grab: h.id, r: .42 }); $('#hint').classList.add('gone'); canvas.style.cursor = 'grabbing'; }, true);
-addEventListener('pointermove', e => { if (drag.on && e.pointerId === drag.id) { const r = canvas.getBoundingClientRect(); ndc.set((e.clientX - r.left) / r.width * 2 - 1, -(e.clientY - r.top) / r.height * 2 + 1); ray.setFromCamera(ndc, camera); if (ray.ray.intersectPlane(drag.plane, P)) { const f = P.sub(drag.from), L = f.length(); if (L > 3.4) f.multiplyScalar(3.4 / L); drag.to.copy(drag.from).addScaledVector(f, 1.25); drag.to.y = clamp(drag.to.y, .12, 2.6); // let the hand come towards the viewer a little so the cloth lifts clear of the car
-      const c = camera.position.clone().sub(drag.from).setY(0).normalize(); drag.to.addScaledVector(c, Math.min(.9, L * .4)); cloth.worker.postMessage({ to: drag.to.toArray() }); cloth.progress = clamp(L / (1.35 * clamp(camera.position.distanceTo(drag.from) / 6.5, 1, 1.3)), 0, 1); if (cloth.progress >= 1) finish(); } } else if (state === 'covered' && e.pointerType === 'mouse' && e.target === canvas && !(e.buttons) && performance.now() - (drag.t || 0) > 90) { drag.t = performance.now(); canvas.style.cursor = hitCloth(e) ? 'grab' : 'default'; } });
-for (const n of ['pointerup', 'pointercancel']) addEventListener(n, e => { if (!drag.on || e.pointerId !== drag.id) return; drag.on = false; controls.enabled = state !== 'intro'; canvas.style.cursor = ''; if (state === 'covered') { cloth.worker.postMessage({ drop: 1 }); cloth.progress = 0; $('#hint').classList.remove('gone'); } });
+canvas.addEventListener('pointerdown', e => { if (state !== 'covered' || e.button) return; const h = hitCloth(e); if (!h) return; controls.enabled = false; drag.on = true; drag.id = e.pointerId; canvas.setPointerCapture?.(e.pointerId); drag.from.copy(h.p); drag.to.copy(h.p); drag.plane.setFromNormalAndCoplanarPoint(camera.getWorldDirection(V3()).negate(), h.p); cloth.awake = true; gov.hold = true; cloth.sim.grab(h.id, .42); $('#hint').classList.add('gone'); canvas.style.cursor = 'grabbing'; }, true);
+addEventListener('pointermove', e => { if (drag.on && e.pointerId === drag.id) { if (aim(e).intersectPlane(drag.plane, P)) { const f = P.sub(drag.from), L = f.length(); if (L > 3.4) f.multiplyScalar(3.4 / L); drag.to.copy(drag.from).addScaledVector(f, 1.25); drag.to.y = clamp(drag.to.y, .12, 2.6); // let the hand come towards the viewer a little so the cloth lifts clear of the car
+      toward.copy(camera.position).sub(drag.from).setY(0).normalize(); drag.to.addScaledVector(toward, Math.min(.9, L * .4)); cloth.sim.move(drag.to); cloth.progress = clamp(L / (1.35 * clamp(camera.position.distanceTo(drag.from) / 6.5, 1, 1.3)), 0, 1); if (cloth.progress >= 1) finish(); } } else if (state === 'covered' && e.pointerType === 'mouse' && e.target === canvas && !(e.buttons) && performance.now() - (drag.t || 0) > 90) { drag.t = performance.now(); canvas.style.cursor = hitCloth(e) ? 'grab' : 'default'; } });
+for (const n of ['pointerup', 'pointercancel']) addEventListener(n, e => { if (!drag.on || e.pointerId !== drag.id) return; drag.on = gov.hold = false; controls.enabled = state !== 'intro'; canvas.style.cursor = ''; if (state === 'covered') { cloth.sim.drop(); cloth.progress = 0; $('#hint').classList.remove('gone'); } });
 
 /* ---------- small timeline ---------- */
 const tw = []; const ease = t => t < .5 ? 4 * t * t * t : 1 - (-2 * t + 2) ** 3 / 2, soft = t => 1 - (1 - t) ** 3;
@@ -188,14 +169,14 @@ function setPaint(i, quick) {
   document.querySelectorAll('#paints button').forEach((b, j) => b.setAttribute('aria-pressed', j === i)); $('#pname').textContent = p.name; $('#pfin').textContent = p.finish;
 }
 async function finish() { // the pull has gone far enough: the cloth leaves, the hall wakes up
-  if (state !== 'covered') return; state = 'reveal'; drag.on = false; canvas.style.cursor = ''; document.body.dataset.state = 'reveal'; $('#hint').classList.add('gone'); let d = drag.to.clone().sub(drag.from).setY(0); if (d.length() < .3) d.set(-1, 0, .35); cloth.awake = true; cloth.worker.postMessage({ auto: [d.x, d.z], slow: calm ? 1 : .62 }); cloth.progress = 1; idle = -8;
+  if (state !== 'covered') return; state = 'reveal'; drag.on = false; canvas.style.cursor = ''; document.body.dataset.state = 'reveal'; $('#hint').classList.add('gone'); let d = drag.to.clone().sub(drag.from).setY(0); if (d.length() < .3) d.set(-1, 0, .35); cloth.awake = true; cloth.sim.finish(d.x, d.z); cloth.sim.pace = calm ? 1 : .62; cloth.progress = 1; idle = -8;
   const away = V3(d.x, 0, d.z).normalize(); flyTo(V3(-4.1, .95, 4.6), V3(1.0, .72, 0), 4.6, ease);
-  await wait(1.15); snd.hit(); cloth.progress = 0; cloth.worker.postMessage({ slow: .8 });
+  await wait(1.15); snd.hit(); cloth.progress = 0; cloth.sim.pace = .8;
   const flash = tween(.9, k => { ringMat.uniforms.sw.value = k * 1.1; ringMat.uniforms.k.value = 11; }, t => t); for (let i = 0; i < 4; i++) { const a = i / 4, b = (i + 1) / 4; snd.thunk(.42 - i * .05); await tween(.26, k => hallLight(lerp(a, b, k)), soft); } await flash;
   U.sweep.value = 0; snd.chime(); lamps(1); tween(1.5, k => U.sweep.value = k * 1.2); await wait(1.2);
-  tween(.8, k => { cloth.mesh.material.userData.u.gone.value = k; }).then(() => { cloth.active = cloth.awake = false; cloth.mesh.visible = false; dirty(); cloth.worker.postMessage({ stop: 1 }); }); state = 'open'; document.body.dataset.state = 'open'; setTimeout(warm, 2500); controls.enabled = !camMove; idle = 0; $('#title').focus?.({ preventScroll: true });
+  tween(.8, k => { cloth.mesh.material.userData.u.gone.value = k; }).then(() => { cloth.active = cloth.awake = gov.hold = false; cloth.mesh.visible = false; dirty(); }); state = 'open'; document.body.dataset.state = 'open'; setTimeout(warm, 2500); controls.enabled = !camMove; idle = 0; $('#title').focus?.({ preventScroll: true });
 }
-async function cover() { state = 'covered'; await tween(.5, k => post.u.fade.value = k); if (where !== 'hall') await setScene('hall', true); cloth.worker.postMessage({ reset: 1, slow: 1 }); cloth.active = true; cloth.awake = false; cloth.progress = 0; cloth.mesh.visible = true; cloth.mesh.material.userData.u.gone.value = 0; hallLight(0); ringMat.uniforms.k.value = 0; ringMat.uniforms.sw.value = 0; U.drl.value = U.head.value = U.tail.value = 0; M.lens.emissiveIntensity = M.taillens.emissiveIntensity = 0; snd.cover(); document.body.dataset.state = 'covered'; $('#hint').classList.remove('gone'); $('#shot').classList.add('dim'); camera.position.copy(fit(V3(-5.6, 1.25, 4.9), V3(1.2, .68, 0))); controls.target.set(1.2, .68, 0); await tween(1, k => post.u.fade.value = 1 - k); }
+async function cover() { state = 'covered'; await tween(.5, k => post.u.fade.value = k); if (where !== 'hall') await setScene('hall', true); resetCloth(); cloth.active = true; cloth.awake = false; cloth.progress = 0; cloth.mesh.visible = true; cloth.mesh.material.userData.u.gone.value = 0; hallLight(0); ringMat.uniforms.k.value = 0; ringMat.uniforms.sw.value = 0; U.drl.value = U.head.value = U.tail.value = 0; M.lens.emissiveIntensity = M.taillens.emissiveIntensity = 0; snd.cover(); document.body.dataset.state = 'covered'; $('#hint').classList.remove('gone'); $('#shot').classList.add('dim'); camera.position.copy(fit(V3(-5.6, 1.25, 4.9), V3(1.2, .68, 0))); controls.target.set(1.2, .68, 0); await tween(1, k => post.u.fade.value = 1 - k); }
 async function enter(sound) { if (state !== 'intro') return; if (sound) snd.start(); $('#mute').setAttribute('aria-pressed', !!sound); wake(8); state = 'covered'; document.body.dataset.state = 'covered'; camera.position.copy(fit(V3(-8.4, 2.6, 6.6), V3(1.2, .8, 0))); controls.target.set(1.2, .8, 0); tween(2.6, k => post.u.fade.value = 1 - k, t => t); await flyTo(V3(-5.6, 1.25, 4.9), V3(1.2, .68, 0), 5.2, soft); }
 
 /* ---------- interface ---------- */
@@ -215,10 +196,10 @@ let rt = null, mirrorOff = !T.refl, shadowDirty = true, mirrorSize = T.refl; con
 function sizeMirror(n) { mirrorSize = n; rt?.dispose(); const a = innerWidth / innerHeight, k = Math.sqrt(a); rt = new THREE.WebGLRenderTarget(Math.round(n * k), Math.round(n / k), { type: THREE.HalfFloatType, generateMipmaps: true, minFilter: THREE.LinearMipmapLinearFilter }); U.refl.value = rt.texture; }
 function dirty() { shadowDirty = true; wake(); }
 function prepare() { // everything a frame needs before the main picture
-  const d = camera.position.distanceTo(controls.target), hidden = cloth.active && !cloth.awake && state !== 'reveal'; for (const [q, g] of hall.sides || []) g.visible = camera.position.z * q < 8.4;
+  const d = camera.position.distanceTo(controls.target), hidden = cloth.active && state !== 'reveal' && state !== 'open' && cloth.lift < .03; for (const [q, g] of hall.sides || []) g.visible = camera.position.z * q < 8.4;
   if (d < T_near && !car.hi && car.wantHi) { car.wantHi(); } const best = car.hi && d < T_near ? car.hi : car.near, show = v => { for (const g of [car.near, car.hi, car.far]) if (g) g.visible = g === v; };
   const mir = !mirrorOff && U.reflK.value > .01; if (mir || shadowDirty || cloth.awake) {
-    show(car.far); renderer.shadowMap.needsUpdate = shadowDirty || !!cloth.awake; shadowDirty = false; ground.visible = false; for (const b of beams) b.visible = false; const du = dust[0].visible; dust[0].visible = false; camera.clearViewOffset();
+    show(hidden ? null : car.far); renderer.shadowMap.needsUpdate = shadowDirty || !!cloth.awake; shadowDirty = false; ground.visible = false; for (const b of beams) b.visible = false; const du = dust[0].visible; dust[0].visible = false; camera.clearViewOffset();
     if (mir) { rc.fov = camera.fov; rc.aspect = camera.aspect; rc.near = camera.near; rc.far = camera.far; rc.updateProjectionMatrix(); const p = camera.position, t = V3(0, 0, -1).applyQuaternion(camera.quaternion).add(p); rc.position.set(p.x, -p.y, p.z); rc.lookAt(t.x, -t.y, t.z); rc.updateMatrixWorld(); U.reflM.value.copy(tb).multiply(rc.projectionMatrix).multiply(rc.matrixWorldInverse); renderer.setRenderTarget(rt); renderer.clear(); renderer.render(scene, rc); }
     else { rc.position.set(0, 500, 0); rc.lookAt(0, 1000, 0); rc.updateMatrixWorld(); renderer.setRenderTarget(tiny); renderer.render(scene, rc); }
     renderer.setRenderTarget(null); renderer.shadowMap.needsUpdate = false; ground.visible = true; dust[0].visible = du; for (const b of beams) b.visible = U.head.value > .01;
@@ -232,7 +213,7 @@ function size() { const w = innerWidth, h = innerHeight; camera.aspect = w / h; 
 let rs; addEventListener('resize', () => { clearTimeout(rs); rs = setTimeout(size, 80); }); new MutationObserver(() => wake(8)).observe(document.body, { attributes: true, attributeFilter: ['data-state'] }); document.addEventListener('visibilitychange', () => { wake(4); gov.settle(30); }); canvas.addEventListener('webglcontextlost', e => { e.preventDefault(); location.reload(); });
 function update(dt) {
   U.time.value += dt; if (tw.length) wake(2); for (let i = tw.length - 1; i >= 0; i--) { const a = tw[i]; a.t += dt; if (a.t < 0) continue; const k = clamp(a.t / a.d, 0, 1); a.f(a.e(k)); if (k >= 1) { tw.splice(tw.indexOf(a), 1); a.r(); } }
-  if (cloth.awake) { wake(2); if (!cloth.busy) { cloth.busy = true; cloth.worker.postMessage({ tick: dt + (cloth.debt || 0) }); cloth.debt = 0; } else cloth.debt = Math.min(.03, (cloth.debt || 0) + dt); if (state === 'covered' && !drag.on) { cloth.calm = cloth.speed < .012 ? (cloth.calm || 0) + dt : 0; if (cloth.calm > .5) { cloth.awake = false; dirty(); } } else cloth.calm = 0; }
+  if (cloth.awake) { const s = cloth.sim; wake(2); cloth.ms = s.advance(dt); cloth.tex.needsUpdate = true; cloth.speed = s.speed; cloth.cover = s.cover; cloth.lift = Math.max(cloth.lift, s.lift); if (state === 'covered' && s.cover < .7) finish(); if (state === 'covered' && !drag.on) { cloth.calm = cloth.speed < .012 ? (cloth.calm || 0) + dt : 0; if (cloth.calm > .5) { cloth.awake = false; dirty(); } } else cloth.calm = 0; }
   if (!camMove) controls.update(); if (camera.position.y < .16) camera.position.y = .16; snd.frame(dt, cloth.awake ? cloth.speed : 0, state === 'covered' || state === 'reveal' ? cloth.progress : 0);
 }
 function draw() { renderer.info.reset(); U.frame.value = 0; prepare(); post.moving(U.time.value * 7 % 61); }
@@ -246,6 +227,14 @@ function loop(now) {
 let showStats = 0, statT = 0; function report(s, now, force) { if (!showStats || (!force && now - statT < 300)) return; statT = now; $('#stats').textContent = `${s}\n${gov.fps ? Math.round(gov.fps) + ' fps while moving' : ''}\nlive ${post.mt?.width}×${post.mt?.height}\nstill ${post.W}×${post.H}\nscreen scale ${devicePixelRatio}\n${renderer.info.render.calls} draws, ${Math.round(renderer.info.render.triangles / 1000)}k triangles\ncloth ${cloth.ms ? cloth.ms.toFixed(1) + ' ms' : 'idle'}, level ${gov.level}\nsound ${snd.info()}\n${gpu.slice(0, 60)}`; }
 let tapN = 0; $('#title').onclick = () => { if (++tapN > 2) { tapN = 0; showStats ^= 1; $('#stats').hidden = !showStats; wake(3); } setTimeout(() => tapN = 0, 900); };
 
+/* One hidden frame with everything in it, while the screen is still black. The graphics chip receives the car, the lamps and every program now,
+   not in the middle of the first pull. */
+function rehearse() {
+  const back = []; scene.traverse(o => { if (o.isMesh || o.isPoints) { back.push([o, o.visible, o.frustumCulled]); o.visible = true; o.frustumCulled = false; } }); // nothing may be skipped for being out of view
+  const h = U.head.value; U.head.value = 1; cloth.lift = 1; camera.lookAt(controls.target); draw(); cloth.lift = 0; draw(); U.head.value = h; for (const [o, v, f] of back) { o.visible = v; o.frustumCulled = f; }
+  const g = renderer.getContext(); g.readPixels(0, 0, 1, 1, g.RGBA, g.UNSIGNED_BYTE, new Uint8Array(4)); cloth.sim.warm(); cloth.tex.needsUpdate = true;
+}
+
 /* ---------- go ---------- */
 (async () => {
   try {
@@ -255,7 +244,7 @@ let tapN = 0; $('#title').onclick = () => { if (++tapN > 2) { tapN = 0; showStat
     buildHall(); await breathe(); buildCar(g, far); await breathe(); ENV.hallOff = hallEnv(false); ENV.hallOn = hallEnv(true); setPaint(0, true); size(); if (T.refl) sizeMirror(T.refl); await setScene('hall', true); hallLight(0); lamps(0); U.drl.value = 0; camera.position.copy(fit(V3(-8.4, 2.6, 6.6), V3(1.2, .8, 0))); controls.target.set(1.2, .8, 0); controls.enabled = false; post.u.fade.value = 1;
     if (far && !cpu) car.wantHi = () => { car.wantHi = null; bytes('car_hi.glb').then(parse).then(h => { const m = assemble(h); m.visible = false; car.add(m); car.hi = m; dirty(); }).catch(() => { }); };
     if (!TEST) { // shaders are built in parallel by the driver; indoor ones first, outdoor ones while the visitor is still looking at the cloth
-      renderer.setRenderTarget(post.mt); const indoor = renderer.compileAsync(scene, camera); key.visible = rim.visible = false; sun.visible = true; renderer.compileAsync(scene, camera).catch(() => { }); key.visible = rim.visible = true; sun.visible = false; renderer.setRenderTarget(null); await indoor; await breathe(); draw(); requestAnimationFrame(loop); }
+      renderer.setRenderTarget(post.mt); const indoor = renderer.compileAsync(scene, camera); key.visible = rim.visible = false; sun.visible = true; renderer.compileAsync(scene, camera).catch(() => { }); key.visible = rim.visible = true; sun.visible = false; renderer.setRenderTarget(null); await indoor; await breathe(); rehearse(); draw(); requestAnimationFrame(loop); }
     bar.style.width = '100%'; document.body.dataset.ready = '1'; $('#go').disabled = $('#gomute').disabled = false; if (!navigator.connection?.saveData) snd.preload();
   } catch (e) { console.error(e); $('#status').textContent = renderer?.getContext?.() ? 'The 3D scene could not load. Refresh the page to try again.' : 'This browser cannot show 3D. Try a current version of Chrome, Safari, Edge or Firefox.'; }
 })();

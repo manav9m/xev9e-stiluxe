@@ -62,7 +62,7 @@ export class Governor {
   constructor(p, o) { Object.assign(this, { p, ...o }); this.t = []; this.skip = 30; this.cap = o.max; this.until = 0; this.wait = 12000; this.level = 0; this.bad = 0; this.lv = 0; this.fps = 0; }
   settle(n = 20) { this.skip = Math.max(this.skip, n); this.t.length = 0; }
   frame(ms, now) {
-    if (ms > 250) return; if (this.skip-- > 0) return; this.t.push(ms); if (this.t.length < 24) return; const s = [...this.t].sort((a, b) => a - b), m = s[12]; this.fps = 1000 / m; this.t.length = 0; const r = this.p.ratio, top = Math.min(this.max, this.p.native);
+    if (ms > 250) return; if (this.skip-- > 0) return; this.t.push(ms); if (this.t.length < 24) return; const s = [...this.t].sort((a, b) => a - b), m = s[12]; this.fps = 1000 / m; this.t.length = 0; if (this.hold && m < 30) return; /* changing resolution costs a moment, so not while the cloth is in hand unless it is really slow */ const r = this.p.ratio, top = Math.min(this.max, this.p.native);
     if (m > 23) {
       if (r > this.min * 1.01) { this.cap = r * .97; this.until = now + this.wait; this.wait = Math.min(this.wait * 2, 120000); this.p.ratio = Math.max(this.min, r * (m > 40 ? .7 : .84)); this.settle(8); }
       else if (m > 27 && ++this.bad > 2 && this.level < 3) { this.bad = 0; this.lv = now; this.onLevel(++this.level); this.settle(12); } // lowest resolution is still slow for a while: drop an effect
